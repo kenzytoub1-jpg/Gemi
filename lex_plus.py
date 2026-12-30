@@ -8,6 +8,8 @@ from collections import defaultdict, deque
 from datetime import date
 
 from google.genai import types
+from telegram import Update
+from telegram.ext import TypeHandler
 
 # اسم الملف الأصلي بلا .py
 b = importlib.import_module(os.getenv("BOT_MODULE", "bot"))
@@ -142,6 +144,61 @@ async def limited_process(update, context, forced_text=None):
     await original_process(update, context, forced_text)
 
 
+# ---------- 5) Guest Mode + رسالة Inline الفارغة ----------
+original_inline = b.handle_inline_query
+
+
+async def inline_query(update, context):
+    q, user = update.inline_query, update.effective_user
+    if q and user and not q.query.strip() and b.is_allowed(user.id):
+        await q.answer([b.InlineQueryResultArticle(
+            id="help", title="سقسي واش حاب",
+            input_message_content=b.InputTextMessageContent("سقسي واش حاب 👇"),
+        )], cache_time=0, is_personal=True)
+        return
+    await original_inline(update, context)
+
+
+async def guest(update, context):
+    gm = update.api_kwargs.get("guest_message") or getattr(update, "guest_message", None)
+    if not gm:
+        return
+    if not isinstance(gm, dict):
+        gm = gm.to_dict()
+    user_id = (gm.get("from") or {}).get("id")
+    if not user_id or not b.is_allowed(user_id):
+        return
+    now, q = time.monotonic(), hits[user_id]
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= RATE_LIMIT:
+        return
+    q.append(now)
+
+    name = b.get_bot_username(context)
+    text = b.strip_bot_mention(gm.get("text") or gm.get("caption") or "", name)
+    rep = gm.get("reply_to_message") or {}
+    quoted = rep.get("text") or rep.get("caption") or ""
+    if quoted:
+        text = f"[الميساج اللي دار عليه Reply]:\n{quoted}\n\n{text}"
+    if not text.strip():
+        answer = "سقسي واش حاب 👇"
+    else:
+        try:
+            answer = await b.asyncio.to_thread(b.ask_gemini_once, text)
+        except Exception as e:
+            b.logger.error("Guest error: %s", e)
+            answer = b.format_gemini_error(e)
+
+    await context.bot.do_api_request("answerGuestQuery", api_kwargs={
+        "guest_query_id": gm["guest_query_id"],
+        "result": {
+            "type": "article", "id": "g", "title": "LEX",
+            "input_message_content": {"message_text": answer[:4000]},
+        },
+    })
+
+
 # ---------- 4) معالج أخطاء عام ----------
 original_post_init = b.post_init
 
@@ -152,6 +209,7 @@ async def on_error(update, context):
 
 async def post_init(app):
     app.add_error_handler(on_error)
+    app.add_handler(TypeHandler(Update, guest), group=1)
     await original_post_init(app)
 
 
@@ -160,6 +218,7 @@ b.conv_history = history
 b.user_modes = modes
 b.process_message = limited_process
 b.post_init = post_init
+b.handle_inline_query = inline_query
 
 if __name__ == "__main__":
     b.main()
