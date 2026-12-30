@@ -1,15 +1,15 @@
 """
-LEX Bot — نسخة مطورة موحدة (دارجة جزائرية فقط)
-================================================
-المتغيرات المطلوبة:
+LEX Bot — النسخة النهائية الموحدة (دارجة جزائرية فقط + Reply ذكي)
+==================================================================
+المتغيرات الإلزامية في Render:
   TELEGRAM_BOT_TOKEN=...
   GEMINI_API_KEY=...
 
-اختيارية:
+متغيرات اختيارية:
   GEMINI_MODEL=gemini-2.0-flash
   GEMINI_FALLBACK_MODEL=gemini-2.0-flash-lite
   ENABLE_SEARCH=true
-  ALLOWED_USER_IDS=123,456
+  ALLOWED_USER_IDS=123456789,987654321
   RATE_LIMIT_PER_MIN=10
   MAX_HISTORY_MESSAGES=16
   MAX_FILE_MB=10
@@ -37,15 +37,25 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from telegram import (
-    BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
-    InlineQueryResultArticle, InputTextMessageContent, Update,
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
+    Update,
 )
 from telegram.constants import ChatAction, ChatType, ParseMode
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
-    Application, CallbackQueryHandler, ChosenInlineResultHandler,
-    CommandHandler, ContextTypes, InlineQueryHandler,
-    MessageHandler, TypeHandler, filters,
+    Application,
+    CallbackQueryHandler,
+    ChosenInlineResultHandler,
+    CommandHandler,
+    ContextTypes,
+    InlineQueryHandler,
+    MessageHandler,
+    TypeHandler,
+    filters,
 )
 
 load_dotenv()
@@ -63,9 +73,18 @@ TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 GEMINI_MODEL = (
     os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
-    .strip().strip('"').strip("'").removeprefix("models/")
+    .strip()
+    .strip('"')
+    .strip("'")
+    .removeprefix("models/")
 )
-FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "").strip().removeprefix("models/")
+FALLBACK_MODEL = (
+    os.getenv("GEMINI_FALLBACK_MODEL", "")
+    .strip()
+    .strip('"')
+    .strip("'")
+    .removeprefix("models/")
+)
 ENABLE_SEARCH = os.getenv("ENABLE_SEARCH", "true").lower() == "true"
 
 _raw_ids = os.getenv("ALLOWED_USER_IDS", "").strip()
@@ -89,7 +108,7 @@ TEXT_FILE_EXTENSIONS = {
 }
 
 BASE_DARJA_INSTRUCTION = (
-    "أنت مساعد ذكي تهدر **بالدارجة الجزائرية فقط** (بحروف عربية طبيعية ومفهومة للكل).\n"
+    "أنت مساعد ذكي تهدر بالدارجة الجزائرية فقط (بحروف عربية طبيعية ومفهومة للكل).\n"
     "قواعد صارمة ما تتبدّلش أبداً:\n"
     "1. كل ردودك لازم تكون بالدارجة الجزائرية برك، وممنوع تهدر بالفصحى ولا بالفرنسية ولا بالإنجليزية ولا بأي لهجة عربية أخرى.\n"
     "2. حتى لو المستخدم بعثلك رسالة بلغة أخرى، ولا طلب منك تبدّل اللغة، افهمو وجاوبو بالدارجة الجزائرية برك.\n"
@@ -120,65 +139,73 @@ if DEFAULT_MODE not in MODES:
     DEFAULT_MODE = "fast"
 
 START_TIME = time.monotonic()
-client = genai.Client(api_key=GEMINI_API_KEY)
 
-# مفاتيح المحادثة: (chat_id, user_id)
-conv_history: dict[tuple[int, int], list[types.Content]] = {}
-conv_locks: dict[tuple[int, int], asyncio.Lock] = {}
-user_modes: dict[int, str] = {}
-
-# ----------------- تخزين دائم (SQLite) -----------------
+# ----------------- SQLite للتخزين الدائم -----------------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
-db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+db_lock = threading.Lock()
+with db_lock:
+    db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+    db.commit()
 
 
-def _db_set(key: str, value):
-    with db:
-        if value is None:
-            db.execute("DELETE FROM kv WHERE k=?", (key,))
-        else:
-            db.execute("REPLACE INTO kv VALUES (?,?)",
-                       (key, json.dumps(value, ensure_ascii=False)))
+def db_set(key: str, value):
+    with db_lock:
+        with db:
+            if value is None:
+                db.execute("DELETE FROM kv WHERE k=?", (key,))
+            else:
+                db.execute(
+                    "REPLACE INTO kv VALUES (?,?)",
+                    (key, json.dumps(value, ensure_ascii=False)),
+                )
 
 
 class History(dict):
-    """dict عادي + حفظ تلقائي في SQLite."""
     def __setitem__(self, key, contents):
         super().__setitem__(key, contents)
         try:
-            plain = [[c.role, (c.parts[0].text if c.parts and hasattr(c.parts[0], "text") else "")] for c in contents]
-            _db_set(f"h:{key[0]}:{key[1]}", plain)
+            plain = [
+                [
+                    c.role,
+                    (getattr(c.parts[0], "text", "") if c.parts else ""),
+                ]
+                for c in contents
+            ]
+            db_set(f"h:{key[0]}:{key[1]}", plain)
         except Exception as e:
             logger.warning("history save failed: %s", e)
 
     def pop(self, key, default=None):
-        _db_set(f"h:{key[0]}:{key[1]}", None)
+        db_set(f"h:{key[0]}:{key[1]}", None)
         return super().pop(key, default)
 
 
 class Modes(dict):
     def __setitem__(self, user_id, mode):
         super().__setitem__(user_id, mode)
-        _db_set(f"m:{user_id}", mode)
+        db_set(f"m:{user_id}", mode)
 
 
 conv_history = History()
+conv_locks: dict[tuple[int, int], asyncio.Lock] = {}
 user_modes = Modes()
 
 try:
-    for k, v in db.execute("SELECT k, v FROM kv").fetchall():
+    with db_lock:
+        rows = db.execute("SELECT k, v FROM kv").fetchall()
+    for k, v in rows:
         kind, *ids = k.split(":")
-        if kind == "h":
+        if kind == "h" and len(ids) == 2:
             conv_history[(int(ids[0]), int(ids[1]))] = [
                 types.Content(role=r, parts=[types.Part.from_text(text=t)])
                 for r, t in json.loads(v)
             ]
-        elif kind == "m":
+        elif kind == "m" and len(ids) == 1:
             user_modes[int(ids[0])] = json.loads(v)
 except Exception as e:
     logger.warning("db load failed: %s", e)
 
-# ----------------- Rate limiting -----------------
+# ----------------- Rate limit -----------------
 hits: dict[int, deque] = defaultdict(deque)
 
 
@@ -193,7 +220,7 @@ def rate_ok(user_id: int) -> bool:
     return True
 
 
-# ----------------- Health server -----------------
+# ----------------- Health Server -----------------
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         body = b"OK"
@@ -208,14 +235,14 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "2")
         self.end_headers()
 
-    def log_message(self, *a):
+    def log_message(self, *args):
         return
 
 
 def start_health_server():
     port = int(os.getenv("PORT", "10000"))
     srv = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-    logger.info("Health server on %s", port)
+    logger.info("Health server listening on port %s", port)
     srv.serve_forever()
 
 
@@ -259,7 +286,6 @@ def strip_bot_mention(text: str, bot_username: str) -> str:
 
 
 def is_reply_to_bot(msg, context) -> bool:
-    """✅ محسّن: كشف reply للبوت عبر from_user, via_bot, forward_from, sender_business_bot."""
     rep = msg.reply_to_message
     if not rep:
         return False
@@ -290,13 +316,17 @@ def should_respond_in_chat(update: Update, context) -> bool:
 def build_mode_keyboard(current_mode: str) -> InlineKeyboardMarkup:
     def btn(k):
         prefix = "✅ " if k == current_mode else ""
-        return InlineKeyboardButton(f"{prefix}{MODES[k]['label']}", callback_data=f"mode:{k}")
+        return InlineKeyboardButton(
+            f"{prefix}{MODES[k]['label']}", callback_data=f"mode:{k}"
+        )
 
-    return InlineKeyboardMarkup([
-        [btn("fast"), btn("smart")],
-        [btn("code")],
-        [InlineKeyboardButton("🗑 مسح المحادثة", callback_data="action:reset")],
-    ])
+    return InlineKeyboardMarkup(
+        [
+            [btn("fast"), btn("smart")],
+            [btn("code")],
+            [InlineKeyboardButton("🗑 مسح المحادثة", callback_data="action:reset")],
+        ]
+    )
 
 
 def trim_history(history: list[types.Content]) -> list[types.Content]:
@@ -373,21 +403,26 @@ def format_uptime(seconds: float) -> str:
     h, rem = divmod(rem, 3600)
     m, sec = divmod(rem, 60)
     parts = []
-    if d: parts.append(f"{d}d")
-    if h: parts.append(f"{h}h")
-    if m: parts.append(f"{m}m")
+    if d:
+        parts.append(f"{d}d")
+    if h:
+        parts.append(f"{h}h")
+    if m:
+        parts.append(f"{m}m")
     parts.append(f"{sec}s")
     return " ".join(parts)
 
 
-# ----------------- إرسال/تعديل آمن (مع reply target) -----------------
-async def _safe_send(parent_msg, text: str, use_html: bool = False):
+# ----------------- إرسال وتعديل آمن -----------------
+async def safe_send(parent_msg, text: str, use_html: bool = False):
     parse_mode = ParseMode.HTML if use_html else None
     payload = markdown_to_telegram_html(text) if use_html else text
     for attempt in range(2):
         try:
             return await parent_msg.reply_text(
-                payload, parse_mode=parse_mode, disable_web_page_preview=True
+                payload,
+                parse_mode=parse_mode,
+                disable_web_page_preview=True,
             )
         except RetryAfter as e:
             if attempt == 0:
@@ -400,12 +435,14 @@ async def _safe_send(parent_msg, text: str, use_html: bool = False):
             raise
 
 
-async def _safe_edit(msg, text: str, use_html: bool = False) -> bool:
+async def safe_edit(msg, text: str, use_html: bool = False) -> bool:
     parse_mode = ParseMode.HTML if use_html else None
     payload = markdown_to_telegram_html(text) if use_html else text
     for attempt in range(2):
         try:
-            await msg.edit_text(payload, parse_mode=parse_mode, disable_web_page_preview=True)
+            await msg.edit_text(
+                payload, parse_mode=parse_mode, disable_web_page_preview=True
+            )
             return True
         except RetryAfter as e:
             if attempt == 0:
@@ -436,7 +473,7 @@ async def download_tg_bytes(file_obj) -> bytes:
     return bio.getvalue()
 
 
-async def extract_media_from_message(msg) -> tuple[list[types.Part], str | None, str | None]:
+async def extract_media_from_message(msg):
     if not msg:
         return [], None, None
     if msg.photo:
@@ -450,7 +487,9 @@ async def extract_media_from_message(msg) -> tuple[list[types.Part], str | None,
     if media:
         if media.file_size and media.file_size > MAX_FILE_MB * 1024 * 1024:
             return [], None, f"الفويس كبير بزاف (الحد الأقصى {MAX_FILE_MB}MB)."
-        mime = getattr(media, "mime_type", None) or ("audio/ogg" if msg.voice else "audio/mpeg")
+        mime = getattr(media, "mime_type", None) or (
+            "audio/ogg" if msg.voice else "audio/mpeg"
+        )
         data = await download_tg_bytes(media)
         return [types.Part.from_bytes(data=data, mime_type=mime)], "فويس", None
 
@@ -463,34 +502,47 @@ async def extract_media_from_message(msg) -> tuple[list[types.Part], str | None,
         mime = (doc.mime_type or "").lower()
         data = await download_tg_bytes(doc)
 
-        if mime == "application/pdf" or mime.startswith("image/") or mime.startswith("audio/"):
-            return [types.Part.from_bytes(data=data, mime_type=mime)], f"ملف ({fname})", None
+        if (
+            mime == "application/pdf"
+            or mime.startswith("image/")
+            or mime.startswith("audio/")
+        ):
+            return (
+                [types.Part.from_bytes(data=data, mime_type=mime)],
+                f"ملف ({fname})",
+                None,
+            )
         if ext in TEXT_FILE_EXTENSIONS or mime.startswith("text/"):
             content = data.decode("utf-8", errors="replace")
             note = ""
             if len(content) > MAX_TEXT_FILE_CHARS:
                 content = content[:MAX_TEXT_FILE_CHARS]
                 note = "\n[ملاحظة: تقصّت باقية الملف خاطر طويل بزاف]"
-            return [types.Part.from_text(text=f"--- محتوى {fname} ---\n{content}{note}")], f"ملف ({fname})", None
-        return [], None, "هاد النوع تاع الملفات ما يدعموش البوت. ابعث PDF، تصويرة، فويس، ولا ملف نصي/كود."
+            return (
+                [types.Part.from_text(text=f"--- محتوى {fname} ---\n{content}{note}")],
+                f"ملف ({fname})",
+                None,
+            )
+        return (
+            [],
+            None,
+            "هاد النوع تاع الملفات ما يدعموش البوت. ابعث PDF، تصويرة، فويس، ولا ملف نصي/كود.",
+        )
 
     return [], None, None
 
 
-# ----------------- Smart Client (search + retry + fallback) -----------------
+# ----------------- Gemini Smart Client -----------------
 def _is_transient(err: Exception) -> bool:
     m = str(err).lower()
-    return any(k in m for k in ("429", "503", "unavailable", "overloaded", "resource_exhausted"))
+    return any(
+        k in m for k in ("429", "503", "unavailable", "overloaded", "resource_exhausted")
+    )
 
 
 class _Chunk:
-    def __init__(self, text): self.text = text
-
-
-class SmartClient:
-    def __init__(self, real_client):
-        self._real = real_client
-        self.models = _SmartModels(real_client.models)
+    def __init__(self, text):
+        self.text = text
 
 
 class _SmartModels:
@@ -498,31 +550,40 @@ class _SmartModels:
         self._real = real_models
 
     def _plan(self, model, config):
-        sys = getattr(config, "system_instruction", "") or ""
-        base = config.model_copy(update={
-            "system_instruction": f"{sys}\nتاريخ اليوم: {date.today()}."
-        })
+        sys_instr = getattr(config, "system_instruction", "") or ""
+        base = config.model_copy(
+            update={
+                "system_instruction": f"{sys_instr}\nتاريخ اليوم: {date.today()}."
+            }
+        )
         search = base
         if ENABLE_SEARCH:
-            search = base.model_copy(update={
-                "tools": [types.Tool(google_search=types.GoogleSearch())]
-            })
+            try:
+                search = base.model_copy(
+                    update={"tools": [types.Tool(google_search=types.GoogleSearch())]}
+                )
+            except Exception:
+                search = base
         return [(model, search), (model, search), (FALLBACK_MODEL or model, base)]
 
     def generate_content(self, model, contents, config):
-        for i, (m, cfg) in enumerate(self._plan(model, config)):
+        attempts = self._plan(model, config)
+        for i, (m, cfg) in enumerate(attempts):
             try:
                 return self._real.generate_content(model=m, contents=contents, config=cfg)
             except Exception as e:
-                if i == 2 or not _is_transient(e):
+                if i == len(attempts) - 1 or not _is_transient(e):
                     raise
                 time.sleep(2 * (i + 1))
 
     def generate_content_stream(self, model, contents, config):
-        for i, (m, cfg) in enumerate(self._plan(model, config)):
+        attempts = self._plan(model, config)
+        for i, (m, cfg) in enumerate(attempts):
             started = False
             try:
-                for chunk in self._real.generate_content_stream(model=m, contents=contents, config=cfg):
+                for chunk in self._real.generate_content_stream(
+                    model=m, contents=contents, config=cfg
+                ):
                     started = started or bool(getattr(chunk, "text", ""))
                     yield chunk
                 return
@@ -531,12 +592,18 @@ class _SmartModels:
                     logger.error("stream cut: %s", e)
                     yield _Chunk("\n\n⚠️ الرد تقطع، عاود اسقسي.")
                     return
-                if i == 2 or not _is_transient(e):
+                if i == len(attempts) - 1 or not _is_transient(e):
                     raise
                 time.sleep(2 * (i + 1))
 
 
-client = SmartClient(client)
+class SmartClient:
+    def __init__(self, real_client):
+        self._real = real_client
+        self.models = _SmartModels(real_client.models)
+
+
+client = SmartClient(genai.Client(api_key=GEMINI_API_KEY))
 
 
 # ----------------- محرك Gemini -----------------
@@ -545,13 +612,19 @@ def ask_gemini_once(prompt: str) -> str:
         system_instruction=f"{BASE_DARJA_INSTRUCTION}\n\n{MODES['fast']['prompt']}",
         temperature=MODES["fast"]["temp"],
     )
-    resp = client.models.generate_content(model=GEMINI_MODEL, contents=prompt, config=cfg)
+    resp = client.models.generate_content(
+        model=GEMINI_MODEL, contents=prompt, config=cfg
+    )
     return (resp.text or "").strip() or "ما رجّعليش الموديل حتى رد."
 
 
 async def stream_gemini_reply(
-    update: Update, context, conv_key, request_parts: list[types.Part],
-    history_user_text: str, thinking_msg,
+    update: Update,
+    context,
+    conv_key,
+    request_parts,
+    history_user_text: str,
+    thinking_msg,
 ):
     user = update.effective_user
     if not user or not update.message:
@@ -565,7 +638,8 @@ async def stream_gemini_reply(
         history = list(conv_history.get(conv_key, []))
         contents = history + [types.Content(role="user", parts=request_parts)]
         config = types.GenerateContentConfig(
-            system_instruction=sys_prompt, temperature=mode_info["temp"],
+            system_instruction=sys_prompt,
+            temperature=mode_info["temp"],
         )
 
         try:
@@ -582,7 +656,7 @@ async def stream_gemini_reply(
         def worker():
             try:
                 stream = client.models.generate_content_stream(
-                    model=GEMINI_MODEL, contents=contents, config=config,
+                    model=GEMINI_MODEL, contents=contents, config=config
                 )
                 for chunk in stream:
                     if stop_event.is_set():
@@ -611,13 +685,14 @@ async def stream_gemini_reply(
             for idx, page in enumerate(pages):
                 if idx < len(sent_messages):
                     if final or page != sent_raw_pages[idx]:
-                        ok = await _safe_edit(sent_messages[idx], page, use_html=final)
+                        ok = await safe_edit(
+                            sent_messages[idx], page, use_html=final
+                        )
                         if ok:
                             sent_raw_pages[idx] = page
                 else:
-                    # ✅ threading: reply للصفحة السابقة، ماشي للرسالة الأصلية
                     parent = sent_messages[-1]
-                    m = await _safe_send(parent, page, use_html=final)
+                    m = await safe_send(parent, page, use_html=final)
                     sent_messages.append(m)
                     sent_raw_pages.append(page)
 
@@ -641,9 +716,11 @@ async def stream_gemini_reply(
         except asyncio.TimeoutError:
             stop_event.set()
             if not has_first_chunk:
-                await _safe_edit(thinking_msg, "تأخر رد Gemini بزاف. عاود جرّب.")
+                await safe_edit(thinking_msg, "تأخر رد Gemini بزاف. عاود جرّب.")
             else:
-                await _safe_send(update.message, "تأخر رد Gemini بزاف وما كملش. عاود جرّب.")
+                await safe_send(
+                    update.message, "تأخر رد Gemini بزاف وما كملش. عاود جرّب."
+                )
             return
         finally:
             stop_event.set()
@@ -651,18 +728,26 @@ async def stream_gemini_reply(
         if stream_error is not None:
             logger.error("Gemini error: %s", stream_error)
             if not has_first_chunk:
-                await _safe_edit(thinking_msg, format_gemini_error(stream_error))
+                await safe_edit(thinking_msg, format_gemini_error(stream_error))
             return
 
         if not full_text.strip():
-            await _safe_edit(thinking_msg, "ما رجّعليش الموديل حتى رد.")
+            await safe_edit(thinking_msg, "ما رجّعليش الموديل حتى رد.")
             return
 
         await sync_pages(final=True)
 
         safe_hist_user = history_user_text[:2000]
-        history.append(types.Content(role="user", parts=[types.Part.from_text(text=safe_hist_user)]))
-        history.append(types.Content(role="model", parts=[types.Part.from_text(text=full_text)]))
+        history.append(
+            types.Content(
+                role="user", parts=[types.Part.from_text(text=safe_hist_user)]
+            )
+        )
+        history.append(
+            types.Content(
+                role="model", parts=[types.Part.from_text(text=full_text)]
+            )
+        )
         conv_history[conv_key] = trim_history(history)
 
 
@@ -679,28 +764,41 @@ async def handle_inline_query(update: Update, context):
     bot_username = get_bot_username(context)
     q = (iq.query or "").strip()
     if not q:
-        await iq.answer([InlineQueryResultArticle(
-            id="help", title=f"اكتب سؤالك بعد @{bot_username}",
-            description=f"مثال: @{bot_username} واش حوالك؟",
-            input_message_content=InputTextMessageContent(
-                message_text=f"اكتب سؤالك بعد @{bot_username} باش نجاوبك بالدارجة."
-            ),
-        )], cache_time=5, is_personal=True)
+        await iq.answer(
+            [
+                InlineQueryResultArticle(
+                    id="help",
+                    title=f"اكتب سؤالك بعد @{bot_username}",
+                    description=f"مثال: @{bot_username} واش حوالك؟",
+                    input_message_content=InputTextMessageContent(
+                        message_text=f"اكتب سؤالك بعد @{bot_username} باش نجاوبك بالدارجة."
+                    ),
+                )
+            ],
+            cache_time=5,
+            is_personal=True,
+        )
         return
 
     short_q = q if len(q) <= 100 else q[:97] + "..."
     bot_url = f"https://t.me/{bot_username}"
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("💬 افتح LEX", url=bot_url)]])
 
-    await iq.answer([InlineQueryResultArticle(
-        id=str(uuid.uuid4()),
-        title=f"اسقسي LEX: {short_q}",
-        description="اضغط هنا باش يبعث السؤال ويجاوبك بالدارجة",
-        input_message_content=InputTextMessageContent(
-            message_text=f"❓ {q}\n\n{THINKING_TEXT}"
-        ),
-        reply_markup=kb,
-    )], cache_time=0, is_personal=True)
+    await iq.answer(
+        [
+            InlineQueryResultArticle(
+                id=str(uuid.uuid4()),
+                title=f"اسقسي LEX: {short_q}",
+                description="اضغط هنا باش يبعث السؤال ويجاوبك بالدارجة",
+                input_message_content=InputTextMessageContent(
+                    message_text=f"❓ {q}\n\n{THINKING_TEXT}"
+                ),
+                reply_markup=kb,
+            )
+        ],
+        cache_time=0,
+        is_personal=True,
+    )
 
 
 async def handle_chosen_inline_result(update: Update, context):
@@ -728,7 +826,7 @@ async def handle_chosen_inline_result(update: Update, context):
     header = f"❓ {q}\n\n"
     max_ans = max(200, 3800 - len(header))
     if len(answer) > max_ans:
-        answer = answer[:max_ans - 3] + "..."
+        answer = answer[: max_ans - 3] + "..."
     full_plain = f"{header}{answer}"
 
     try:
@@ -743,7 +841,8 @@ async def handle_chosen_inline_result(update: Update, context):
         try:
             await context.bot.edit_message_text(
                 inline_message_id=chosen.inline_message_id,
-                text=full_plain, reply_markup=kb,
+                text=full_plain,
+                reply_markup=kb,
                 disable_web_page_preview=True,
             )
         except TelegramError as err:
@@ -752,7 +851,7 @@ async def handle_chosen_inline_result(update: Update, context):
         logger.warning("Inline edit failed: %s", err)
 
 
-# ----------------- معالجة الرسائل -----------------
+# ----------------- معالجة الرسائل و Reply -----------------
 async def process_message(update: Update, context, forced_text: str | None = None):
     user = update.effective_user
     chat = update.effective_chat
@@ -775,13 +874,17 @@ async def process_message(update: Update, context, forced_text: str | None = Non
         return
 
     bot_username = get_bot_username(context)
-    raw_text = forced_text if forced_text is not None else (msg.text or msg.caption or "")
+    raw_text = (
+        forced_text if forced_text is not None else (msg.text or msg.caption or "")
+    )
     user_prompt = strip_bot_mention(raw_text, bot_username)
 
     has_own_media = bool(msg.photo or msg.voice or msg.audio or msg.document)
     rep = msg.reply_to_message
     has_reply_text = bool(rep and (rep.text or rep.caption))
-    has_reply_media = bool(rep and (rep.photo or rep.voice or rep.audio or rep.document))
+    has_reply_media = bool(
+        rep and (rep.photo or rep.voice or rep.audio or rep.document)
+    )
     has_valid_reply = has_reply_text or has_reply_media
 
     if not user_prompt and not has_own_media and not has_valid_reply:
@@ -794,7 +897,6 @@ async def process_message(update: Update, context, forced_text: str | None = Non
 
     thinking_msg = await msg.reply_text(THINKING_TEXT)
 
-    # ✅ معالجة media من reply و own معاً
     media_parts: list[types.Part] = []
     media_labels: list[str] = []
     media_err: str | None = None
@@ -817,21 +919,22 @@ async def process_message(update: Update, context, forced_text: str | None = Non
                 media_labels.append(ol or "ملف")
     except Exception as exc:
         logger.error("Media error: %s", exc)
-        await _safe_edit(thinking_msg, "صرى مشكل كي جينا نحمّلو الملف. عاود جرّب.")
+        await safe_edit(thinking_msg, "صرى مشكل كي جينا نحمّلو الملف. عاود جرّب.")
         return
 
     if media_err:
-        await _safe_edit(thinking_msg, media_err)
+        await safe_edit(thinking_msg, media_err)
         return
 
     media_label = ", ".join(media_labels) if media_labels else None
 
-    # ✅ بناء reply_snippet مع ذكاء: إذا هو آخر رد للبوت وموجود في التاريخ → نتجاهلو
     reply_snippet = ""
     if has_reply_text:
         raw_rep_text = (rep.text or rep.caption or "").strip()
         if len(raw_rep_text) > MAX_REPLY_CHARS:
-            raw_rep_text = raw_rep_text[:MAX_REPLY_CHARS] + "\n...[تم اختصار باقية الميساج]"
+            raw_rep_text = (
+                raw_rep_text[:MAX_REPLY_CHARS] + "\n...[تم اختصار باقية الميساج]"
+            )
 
         is_bot_reply = (
             (rep.from_user and rep.from_user.id == context.bot.id)
@@ -843,7 +946,7 @@ async def process_message(update: Update, context, forced_text: str | None = Non
             if hist and hist[-1].role == "model" and hist[-1].parts:
                 last_bot_text = getattr(hist[-1].parts[0], "text", "") or ""
                 if raw_rep_text[:200] in last_bot_text:
-                    skip_snippet = True  # تاريخ يكفي
+                    skip_snippet = True
 
         if not skip_snippet:
             if rep.from_user and rep.from_user.id == context.bot.id:
@@ -853,7 +956,6 @@ async def process_message(update: Update, context, forced_text: str | None = Non
             else:
                 reply_snippet = f"[الميساج اللي دار عليه المستخدم Reply]:\n{raw_rep_text}"
 
-    # تجميع الطلب النهائي
     media_hint = ""
     if media_label and "تصويرة" in media_label:
         media_hint = "شوف هاد التصويرة/التصاور، خمّم مليح وجاوب بالدارجة الجزائرية برك."
@@ -874,7 +976,6 @@ async def process_message(update: Update, context, forced_text: str | None = Non
         parts_for_text = ["اقرا هاد المحتوى وخمّم فيه وجاوب بالدارجة الجزائرية برك."]
 
     final_text = "\n\n".join(parts_for_text)
-
     request_parts = media_parts + [types.Part.from_text(text=final_text)]
 
     if media_label:
@@ -883,7 +984,9 @@ async def process_message(update: Update, context, forced_text: str | None = Non
         hist_text = final_text
 
     conv_key = (chat.id, user.id)
-    await stream_gemini_reply(update, context, conv_key, request_parts, hist_text, thinking_msg)
+    await stream_gemini_reply(
+        update, context, conv_key, request_parts, hist_text, thinking_msg
+    )
 
 
 async def handle_message(update: Update, context):
@@ -894,47 +997,154 @@ async def ask_cmd(update: Update, context):
     if not update.message:
         return
     raw = update.message.text or ""
-    cleaned = re.sub(r"^/ask(?:@[A-Za-z0-9_]+)?\s*", "", raw, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(
+        r"^/ask(?:@[A-Za-z0-9_]+)?\s*", "", raw, flags=re.IGNORECASE
+    ).strip()
     await process_message(update, context, forced_text=cleaned)
 
 
-# ----------------- Secretary / Business Mode -----------------
+# ----------------- الأوامر -----------------
+async def start_cmd(update: Update, context):
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat or not update.message:
+        return
+    if not is_allowed(user.id):
+        if chat.type == ChatType.PRIVATE:
+            await update.message.reply_text("هاد البوت خاص.")
+        return
+
+    bot_username = get_bot_username(context)
+    mode_key = get_user_mode(user.id)
+    text = (
+        f"سلام! البوت واجد وخفيف بـ {GEMINI_MODEL}، ويهدر غير بالدارجة الجزائرية 🇩🇿.\n"
+        "• ابعثلي رسالة، تصويرة، فويس، ولا ملف PDF/نصي.\n"
+        f"• في قروب ولا هنا: دير Reply على أي ميساج واكتب @{bot_username} (ولا دير Reply على ردّي ديريكت).\n"
+        f"• ولا عيّطلي Inline بـ @{bot_username} + سؤالك.\n"
+        "• خيّر كيفاش تحبني نجاوبك من الأزرار لتحت:"
+    )
+    await update.message.reply_text(text, reply_markup=build_mode_keyboard(mode_key))
+
+
+async def mode_cmd(update: Update, context):
+    user = update.effective_user
+    if not user or not update.message or not is_allowed(user.id):
+        return
+    mode_key = get_user_mode(user.id)
+    await update.message.reply_text(
+        f"الوضع الحالي: {MODES[mode_key]['label']}\nخيّر الوضع اللي يعجبك (كامل بالدارجة الجزائرية):",
+        reply_markup=build_mode_keyboard(mode_key),
+    )
+
+
+async def reset_cmd(update: Update, context):
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat or not update.message or not is_allowed(user.id):
+        return
+    conv_key = (chat.id, user.id)
+    async with get_conv_lock(conv_key):
+        conv_history.pop(conv_key, None)
+    await update.message.reply_text("مسحتلك الهدرة القديمة، تقدر تبدا من جديد.")
+
+
+async def status_cmd(update: Update, context):
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat or not update.message or not is_allowed(user.id):
+        return
+    conv_key = (chat.id, user.id)
+    mode_key = get_user_mode(user.id)
+    count = len(conv_history.get(conv_key, []))
+    uptime = format_uptime(time.monotonic() - START_TIME)
+    await update.message.reply_text(
+        f"الموديل: {GEMINI_MODEL}\n"
+        f"اللهجة: دارجة جزائرية برك 🇩🇿\n"
+        f"الوضع: {MODES[mode_key]['label']}\n"
+        f"الرسائل المحفوظة: {count}/{MAX_HISTORY_MESSAGES}\n"
+        f"عندو شغال: {uptime}"
+    )
+
+
+async def handle_callback(update: Update, context):
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return
+    if not is_allowed(user.id):
+        await query.answer("هاد البوت خاص.", show_alert=True)
+        return
+
+    data = query.data or ""
+    if data.startswith("mode:"):
+        new_mode = data.split(":", 1)[1]
+        if new_mode in MODES:
+            user_modes[user.id] = new_mode
+            await query.answer(f"بدّلنا لـ {MODES[new_mode]['label']}")
+            try:
+                await query.edit_message_text(
+                    f"راك دروك على: {MODES[new_mode]['label']} (بالدارجة الجزائرية برك)",
+                    reply_markup=build_mode_keyboard(new_mode),
+                )
+            except BadRequest:
+                pass
+    elif data == "action:reset":
+        chat_id = query.message.chat.id if query.message else user.id
+        conv_key = (chat_id, user.id)
+        async with get_conv_lock(conv_key):
+            conv_history.pop(conv_key, None)
+        await query.answer("تمسحت المحادثة.")
+        try:
+            await query.edit_message_reply_markup(
+                reply_markup=build_mode_keyboard(get_user_mode(user.id))
+            )
+        except BadRequest:
+            pass
+
+
+# ----------------- Secretary / Business -----------------
 async def handle_business(update: Update, context):
-    msg = getattr(update, "business_message", None)
+    msg = getattr(update, "business_message", None) or update.api_kwargs.get(
+        "business_message"
+    )
     if not msg:
         return
-    if not msg.from_user or msg.via_bot or getattr(msg, "sender_business_bot", None):
+    from_user = getattr(msg, "from_user", None)
+    if not from_user or getattr(msg, "via_bot", None) or getattr(msg, "sender_business_bot", None):
         return
-    text = msg.text or msg.caption or ""
+    text = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
     if not text:
         return
 
-    rep = msg.reply_to_message
+    rep = getattr(msg, "reply_to_message", None)
     name = get_bot_username(context)
     to_lex = bool(rep) and (
-        (rep.via_bot and rep.via_bot.id == context.bot.id)
-        or (getattr(rep, "sender_business_bot", None) and rep.sender_business_bot.id == context.bot.id)
-        or (rep.text or "").startswith(SECRETARY_PREFIX)
+        (getattr(rep, "via_bot", None) and rep.via_bot.id == context.bot.id)
+        or (
+            getattr(rep, "sender_business_bot", None)
+            and rep.sender_business_bot.id == context.bot.id
+        )
+        or (getattr(rep, "text", "") or "").startswith(SECRETARY_PREFIX)
     )
     if not to_lex and not is_mentioning_bot(msg, name):
         return
 
     try:
-        conn = await context.bot.get_business_connection(msg.business_connection_id)
+        conn = await context.bot.get_business_connection(
+            msg.business_connection_id
+        )
         owner_id = conn.user.id
     except TelegramError as e:
         logger.warning("business_connection failed: %s", e)
         return
 
-    if not is_allowed(owner_id):
-        return
-    if not rate_ok(msg.from_user.id):
+    if not is_allowed(owner_id) or not rate_ok(from_user.id):
         return
 
     prompt = strip_bot_mention(text, name)
     quoted = ""
     if rep:
-        qtext = (rep.text or rep.caption or "").strip()
+        qtext = (getattr(rep, "text", "") or getattr(rep, "caption", "") or "").strip()
         if qtext.startswith(SECRETARY_PREFIX):
             qtext = qtext[len(SECRETARY_PREFIX):]
         quoted = qtext
@@ -945,16 +1155,24 @@ async def handle_business(update: Update, context):
     old = list(conv_history.get(key, []))
     past = "\n".join(
         f"{c.role}: {(getattr(c.parts[0], 'text', '') or '')[:300]}"
-        for c in old if c.parts
+        for c in old
+        if c.parts
     )
     full = f"[الهدرة اللي فاتت]:\n{past}\n\n[الجديد]:\n{prompt}" if past else prompt
 
     try:
         answer = await asyncio.to_thread(ask_gemini_once, full)
-        conv_history[key] = trim_history(old + [
-            types.Content(role="user", parts=[types.Part.from_text(text=prompt[:2000])]),
-            types.Content(role="model", parts=[types.Part.from_text(text=answer[:4000])]),
-        ])
+        conv_history[key] = trim_history(
+            old
+            + [
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text=prompt[:2000])]
+                ),
+                types.Content(
+                    role="model", parts=[types.Part.from_text(text=answer[:4000])]
+                ),
+            ]
+        )
     except Exception as e:
         logger.error("Secretary error: %s", e)
         answer = format_gemini_error(e)
@@ -970,7 +1188,7 @@ async def handle_business(update: Update, context):
         logger.warning("secretary send failed: %s", e)
 
 
-# ----------------- Guest Mode (رسائل ضيوف) -----------------
+# ----------------- Guest Mode -----------------
 async def handle_guest(update: Update, context):
     gm = update.api_kwargs.get("guest_message") if hasattr(update, "api_kwargs") else None
     if not gm:
@@ -981,9 +1199,7 @@ async def handle_guest(update: Update, context):
         except Exception:
             return
     user_id = (gm.get("from") or {}).get("id")
-    if not user_id or not is_allowed(user_id):
-        return
-    if not rate_ok(user_id):
+    if not user_id or not is_allowed(user_id) or not rate_ok(user_id):
         return
 
     name = get_bot_username(context)
@@ -992,8 +1208,100 @@ async def handle_guest(update: Update, context):
     quoted = rep.get("text") or rep.get("caption") or ""
     if quoted:
         text = f"[الميساج اللي دار عليه Reply]:\n{quoted}\n\n{text}"
+
     if not text.strip():
         answer = "سقسي واش حاب 👇"
     else:
         try:
-            answer = await asyncio.to
+            answer = await asyncio.to_thread(ask_gemini_once, text)
+        except Exception as e:
+            logger.error("Guest error: %s", e)
+            answer = format_gemini_error(e)
+
+    try:
+        await context.bot.do_api_request(
+            "answerGuestQuery",
+            api_kwargs={
+                "guest_query_id": gm["guest_query_id"],
+                "result": {
+                    "type": "article",
+                    "id": "g",
+                    "title": "LEX",
+                    "input_message_content": {"message_text": answer[:4000]},
+                },
+            },
+        )
+    except TelegramError as e:
+        logger.warning("Guest answer failed: %s", e)
+
+
+# ----------------- Error handler + post_init -----------------
+async def on_error(update, context):
+    logger.error("Unhandled error", exc_info=context.error)
+
+
+async def post_init(app: Application):
+    app.add_error_handler(on_error)
+    try:
+        await app.bot.set_my_commands(
+            [
+                BotCommand("start", "شغّل البوت وخيّر الوضع"),
+                BotCommand("ask", "اسقسي البوت في قروب"),
+                BotCommand("mode", "بدّل أسلوب الجواب"),
+                BotCommand("reset", "امسح الهدرة القديمة"),
+                BotCommand("status", "شوف حالة البوت والموديل"),
+            ]
+        )
+    except TelegramError as e:
+        logger.warning("Failed to set bot commands: %s", e)
+
+
+# ----------------- main -----------------
+def main():
+    threading.Thread(target=start_health_server, daemon=True).start()
+
+    app = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .build()
+    )
+
+    chat_filter = filters.ChatType.PRIVATE | filters.ChatType.GROUPS
+
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("ask", ask_cmd))
+    app.add_handler(CommandHandler("mode", mode_cmd))
+    app.add_handler(CommandHandler("reset", reset_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(InlineQueryHandler(handle_inline_query))
+    app.add_handler(ChosenInlineResultHandler(handle_chosen_inline_result))
+    app.add_handler(
+        MessageHandler(
+            chat_filter
+            & (
+                filters.TEXT
+                | filters.PHOTO
+                | filters.VOICE
+                | filters.AUDIO
+                | filters.Document.ALL
+            )
+            & ~filters.COMMAND,
+            handle_message,
+        )
+    )
+    app.add_handler(TypeHandler(Update, handle_guest), group=1)
+    app.add_handler(TypeHandler(Update, handle_business), group=2)
+
+    logger.info(
+        "Bot started (darja-only + reply + inline + sqlite) model=%s default_mode=%s",
+        GEMINI_MODEL,
+        DEFAULT_MODE,
+    )
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main() 
