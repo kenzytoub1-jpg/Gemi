@@ -205,6 +205,8 @@ PREFIX = "🤖 LEX:\n"
 
 async def secretary(update, context):
     msg = update.business_message
+    if msg:
+        b.logger.info("SECRETARY: message received, is_reply=%s", bool(msg.reply_to_message))
     if not msg or not msg.from_user or msg.via_bot or msg.sender_business_bot:
         return
     text, rep = msg.text or msg.caption or "", msg.reply_to_message
@@ -232,8 +234,16 @@ async def secretary(update, context):
     quoted = (rep.text or rep.caption or "") if rep else ""
     if quoted:
         prompt = f"[الميساج اللي دار عليه Reply]:\n{quoted}\n\n[الرد]:\n{prompt}"
+    key = (msg.chat.id, conn.user.id)
+    old = list(history.get(key, []))
+    past = "\n".join(f"{c.role}: {c.parts[0].text}" for c in old)
+    full = f"[الهدرة اللي فاتت]:\n{past}\n\n[الجديد]:\n{prompt}" if past else prompt
     try:
-        answer = await b.asyncio.to_thread(b.ask_gemini_once, prompt)
+        answer = await b.asyncio.to_thread(b.ask_gemini_once, full)
+        history[key] = b.trim_history(old + [
+            types.Content(role=r, parts=[types.Part.from_text(text=t[:2000])])
+            for r, t in (("user", prompt), ("model", answer))
+        ])
     except Exception as e:
         b.logger.error("Secretary error: %s", e)
         answer = b.format_gemini_error(e)
