@@ -6,19 +6,29 @@ import os
 import re
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
+    Update,
+)
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
+    ChosenInlineResultHandler,
     CommandHandler,
     ContextTypes,
+    InlineQueryHandler,
     MessageHandler,
     filters,
 )
@@ -296,7 +306,20 @@ def format_uptime(seconds: float) -> str:
     return " ".join(parts)
 
 
-# ----------------- محرك Gemini Streaming -----------------
+# ----------------- محرك Gemini (Streaming + Inline) -----------------
+def ask_gemini_once(prompt: str) -> str:
+    config = types.GenerateContentConfig(
+        system_instruction=f"{BASE_DARJA_INSTRUCTION}\n\n{MODES['fast']['prompt']}",
+        temperature=MODES["fast"]["temp"],
+    )
+    resp = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=config,
+    )
+    return (resp.text or "").strip() or "ما رجّعليش الموديل حتى رد."
+
+
 async def stream_gemini_reply(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -413,6 +436,103 @@ async def stream_gemini_reply(
         user_history[user.id] = trim_history(history)
 
 
+# ----------------- Inline Mode (@ASK2LEX_bot) -----------------
+async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    inline_query = update.inline_query
+    user = update.effective_user
+    if not inline_query or not user:
+        return
+
+    if not is_allowed(user.id):
+        await inline_query.answer([], cache_time=5, is_personal=True)
+        return
+
+    q = (inline_query.query or "").strip()
+    if not q:
+        results = [
+            InlineQueryResultArticle(
+                id="help",
+                title="اكتب سؤالك بعد @ASK2LEX_bot",
+                description="مثال: @ASK2LEX_bot واش حوالك؟",
+                input_message_content=InputTextMessageContent(
+                    message_text="اكتب سؤالك بعد @ASK2LEX_bot باش نجاوبك بالدارجة."
+                ),
+            )
+        ]
+        await inline_query.answer(results, cache_time=5, is_personal=True)
+        return
+
+    short_q = q if len(q) <= 100 else q[:97] + "..."
+    bot_url = f"https://t.me/{context.bot.username}" if context.bot.username else "https://t.me/ASK2LEX_bot"
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("💬 افتح LEX", url=bot_url)]]
+    )
+
+    results = [
+        InlineQueryResultArticle(
+            id=str(uuid.uuid4()),
+            title=f"اسقسي LEX: {short_q}",
+            description="اضغط هنا باش يبعث السؤال ويجاوبك بالدارجة",
+            input_message_content=InputTextMessageContent(
+                message_text=f"❓ {q}\n\n⏳ راني نخمّم..."
+            ),
+            reply_markup=keyboard,
+        )
+    ]
+    await inline_query.answer(results, cache_time=0, is_personal=True)
+
+
+async def handle_chosen_inline_result(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chosen = update.chosen_inline_result
+    user = update.effective_user
+    if not chosen or not user or not is_allowed(user.id):
+        return
+    if chosen.result_id == "help" or not chosen.inline_message_id:
+        return
+
+    q = (chosen.query or "").strip()
+    if not q:
+        return
+
+    bot_url = f"https://t.me/{context.bot.username}" if context.bot.username else "https://t.me/ASK2LEX_bot"
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("💬 افتح LEX", url=bot_url)]]
+    )
+
+    try:
+        answer = await asyncio.to_thread(ask_gemini_once, q)
+    except Exception as e:
+        logger.error("Inline Gemini error (%s): %s", type(e).__name__, e)
+        answer = format_gemini_error(e)
+
+    header = f"❓ {q}\n\n"
+    max_ans = max(200, 3800 - len(header))
+    if len(answer) > max_ans:
+        answer = answer[: max_ans - 3] + "..."
+    full_plain = f"{header}{answer}"
+
+    try:
+        await context.bot.edit_message_text(
+            inline_message_id=chosen.inline_message_id,
+            text=markdown_to_telegram_html(full_plain),
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+            disable_web_page_preview=True,
+        )
+    except BadRequest:
+        try:
+            await context.bot.edit_message_text(
+                inline_message_id=chosen.inline_message_id,
+                text=full_plain,
+                reply_markup=keyboard,
+                disable_web_page_preview=True,
+            )
+        except TelegramError as err:
+            logger.warning("Inline edit failed: %s", err)
+    except TelegramError as err:
+        logger.warning("Inline edit failed: %s", err)
+
+
 # ----------------- الأوامر والرسائل -----------------
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -426,6 +546,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         f"سلام! البوت واجد وخفيف بـ {GEMINI_MODEL}، ويهدر غير بالدارجة الجزائرية 🇩🇿.\n"
         "• ابعثلي رسالة، تصويرة، فويس، ولا ملف PDF/نصي.\n"
+        "• ولا عيّطلي في أي شات بـ @ASK2LEX_bot + سؤالك.\n"
         "• خيّر كيفاش تحبني نجاوبك من الأزرار لتحت:"
     )
     await update.message.reply_text(text, reply_markup=build_mode_keyboard(mode_key))
@@ -641,14 +762,17 @@ def main():
     app.add_handler(CommandHandler("reset", reset_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(InlineQueryHandler(handle_inline_query))
+    app.add_handler(ChosenInlineResultHandler(handle_chosen_inline_result))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_audio))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
 
-    logger.info("Bot started (darja-only) with model=%s, default_mode=%s", GEMINI_MODEL, DEFAULT_MODE)
+    logger.info("Bot started (darja-only + inline) with model=%s, default_mode=%s", GEMINI_MODEL, DEFAULT_MODE)
     app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
     main()
+ 
