@@ -1135,6 +1135,7 @@ async def handle_business(update: Update, context):
     )
     if not msg:
         return
+    logger.info("SECRETARY: message received, is_reply=%s", bool(getattr(msg, "reply_to_message", None)))
     from_user = getattr(msg, "from_user", None)
     if not from_user or getattr(msg, "via_bot", None) or getattr(msg, "sender_business_bot", None):
         return
@@ -1331,3 +1332,4 @@ def main():
 
 if __name__ == "__main__":
     main() 
+ 
