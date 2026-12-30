@@ -801,6 +801,11 @@ async def handle_inline_query(update: Update, context):
     )
 
 
+# ذاكرة قصيرة لوضع Inline (Telegram ما يقولش للبوت فاينا محادثة)
+INLINE_MEMORY_SECONDS = int(os.getenv("INLINE_MEMORY_MINUTES", "10")) * 60
+inline_last: dict[int, float] = {}
+
+
 async def handle_chosen_inline_result(update: Update, context):
     chosen = update.chosen_inline_result
     user = update.effective_user
@@ -817,8 +822,29 @@ async def handle_chosen_inline_result(update: Update, context):
     bot_url = f"https://t.me/{bot_username}"
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("💬 افتح LEX", url=bot_url)]])
 
+    key = (0, user.id)
+    fresh = time.monotonic() - inline_last.get(user.id, float("-inf")) < INLINE_MEMORY_SECONDS
+    question = q
+    if q.startswith("جديد"):
+        fresh = False
+        question = q.removeprefix("جديد").strip() or q
+
     try:
-        answer = await asyncio.to_thread(ask_gemini_once, q)
+        async with get_conv_lock(key):
+            old = list(conv_history.get(key, [])) if fresh else []
+            past = "\n".join(
+                f"{c.role}: {(c.parts[0].text or '')[:600]}" for c in old if c.parts
+            )
+            prompt = (
+                f"[الهدرة اللي فاتت، استعملها غير إذا الجديد مربوط بيها]:\n{past}"
+                f"\n\n[الجديد]:\n{question}"
+            ) if past else question
+            answer = await asyncio.to_thread(ask_gemini_once, prompt)
+            conv_history[key] = trim_history(old + [
+                types.Content(role="user", parts=[types.Part.from_text(text=question[:2000])]),
+                types.Content(role="model", parts=[types.Part.from_text(text=answer[:4000])]),
+            ])
+            inline_last[user.id] = time.monotonic()
     except Exception as e:
         logger.error("Inline Gemini error: %s", e)
         answer = format_gemini_error(e)
