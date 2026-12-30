@@ -199,6 +199,51 @@ async def guest(update, context):
     })
 
 
+# ---------- 6) Secretary Mode: ‏Reply بلا اسم البوت في المحادثات الخاصة ----------
+PREFIX = "🤖 LEX:\n"
+
+
+async def secretary(update, context):
+    msg = update.business_message
+    if not msg or not msg.from_user or msg.via_bot or msg.sender_business_bot:
+        return
+    text, rep = msg.text or msg.caption or "", msg.reply_to_message
+    if not text:
+        return
+    name = b.get_bot_username(context)
+    to_lex = bool(rep) and (
+        (rep.via_bot and rep.via_bot.id == context.bot.id)
+        or (rep.sender_business_bot and rep.sender_business_bot.id == context.bot.id)
+        or (rep.text or "").startswith(PREFIX)
+    )
+    if not to_lex and not b.is_mentioning_bot(msg, name):
+        return  # باقي الرسائل ما تروحش لـ Gemini
+    conn = await context.bot.get_business_connection(msg.business_connection_id)
+    if not b.is_allowed(conn.user.id):
+        return
+    now, q = time.monotonic(), hits[msg.from_user.id]
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= RATE_LIMIT:
+        return
+    q.append(now)
+
+    prompt = b.strip_bot_mention(text, name)
+    quoted = (rep.text or rep.caption or "") if rep else ""
+    if quoted:
+        prompt = f"[الميساج اللي دار عليه Reply]:\n{quoted}\n\n[الرد]:\n{prompt}"
+    try:
+        answer = await b.asyncio.to_thread(b.ask_gemini_once, prompt)
+    except Exception as e:
+        b.logger.error("Secretary error: %s", e)
+        answer = b.format_gemini_error(e)
+    await context.bot.send_message(
+        msg.chat.id, PREFIX + answer[:3900],
+        business_connection_id=msg.business_connection_id,
+        reply_to_message_id=msg.message_id,
+    )
+
+
 # ---------- 4) معالج أخطاء عام ----------
 original_post_init = b.post_init
 
@@ -210,6 +255,7 @@ async def on_error(update, context):
 async def post_init(app):
     app.add_error_handler(on_error)
     app.add_handler(TypeHandler(Update, guest), group=1)
+    app.add_handler(TypeHandler(Update, secretary), group=2)
     await original_post_init(app)
 
 
